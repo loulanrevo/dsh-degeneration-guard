@@ -318,5 +318,36 @@ const LONG_REPEAT = ['我需要先检查服务器状态。\n', '我需要先检�
   check('DSML 标记重复后正常结束', out.at(-1)?.type === 'finish');
 }
 
+// 12. 裸收尾标签退化循环（</parameter>/</invoke>）应截断且绕过冷却
+{
+  let count = 0;
+  const state = { pending: new Map(), recent: new Map() };
+  const runtime = {
+    read: () => ({
+      threshold: 3,
+      shortBonus: 1,
+      inlineRepeat: false,
+      autoResume: true,
+      cooldownEnabled: true,
+      cooldownMinutes: 10,
+      cooldownMax: 2,
+      resumeText: '',
+      resumeSummary: '',
+    }),
+    countHit: () => {
+      count += 1;
+      return count;
+    },
+  };
+  const guard = createStreamGuard(state, runtime);
+  const parts = ['</parameter>\n', '</invoke>\n', '</parameter>\n', '</invoke>\n', '</parameter>\n', '</invoke>\n'];
+  const totals = [];
+  for (let i = 0; i < 3; i += 1) {
+    await collect(guard({ sessionId: 'bare-loop' }, () => upstream(parts)));
+    totals.push(count);
+  }
+  check('裸收尾标签循环：3 次全部拦截（绕过冷却）', totals[2] === 3, JSON.stringify(totals));
+}
+
 console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILED`);
 process.exit(failures === 0 ? 0 : 1);

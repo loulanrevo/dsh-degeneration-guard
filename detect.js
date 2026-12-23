@@ -13,8 +13,9 @@
  *    「好。好。好。」。关闭时只认跨换行的重复，也就是只检测独立段落。
  *
  * 明确不参与判定的行：空行、代码围栏（``` / ~~~）内的行、去掉数字与标点后为空的
- * 装饰行（"1." "---" "===" ），以及仅由 DeepSeek V4.1 的 DSML 工具调用
- * 标记组成的行（例如 `</｜DSML｜ invoke>`）；这些都不是思考内容的复读。
+ * 装饰行（"1." "---" "===" ），以及仅由带 `｜DSML｜` 命名空间的 DeepSeek V4.1
+ * 工具调用标记组成的行（例如 `</｜DSML｜ invoke>`，连续最多跳过 8 行）；
+ * 裸 `</invoke>`/`</parameter>` 退化循环与失控的 DSML 连续循环仍会被拦截。
  */
 
 /** 保留的行数上限；窗口最大 9 行，留够余量即可。 */
@@ -34,14 +35,19 @@ const FENCE = /^(```|~~~)/;
 
 /**
  * DeepSeek V4.1 的 DSML 工具调用协议标记（V4.1 在 calls / invoke / parameter
- * 前有一个空格）。模型偶尔会把工具调用块漏进思考段；整行只有这些标记时，它是
- * 协议外壳而不是思考内容——同一收尾标签出现几次不能作为「原地打转」的证据。
- * 也接受没有结尾 `>` 的残缺标记、相邻的多个标记，以及漏掉 DSML 命名空间的裸标签
- * （如 `</invoke>`）；行内还有其它内容时不排除。
+ * 前有一个空格）。必须带 `｜DSML｜` 或 `|DSML|` 命名空间；无命名空间的裸标签
+ * （如 `</invoke>` / `</parameter>`）不再豁免，避免退化循环一路漏判。
+ * 也接受没有结尾 `>` 的残缺标记、自闭合标记与相邻的多个标记；行内还有其它内容时不排除。
  */
-const DSML_TOKEN = /<\/?\s*(?:｜DSML｜\s*)?(?:function_calls|tool_calls|tool_call|parameter|invoke|calls)\b(?:\s[^<>]*)?\/?>?/giu;
+const DSML_TOKEN = /<\/?\s*[｜|]DSML[｜|]\s*(?:function_calls|tool_calls|tool_call|parameter|invoke|calls)\b(?:\s[^<>]*)?\/?>?/giu;
 
-/** 这一行是否仅由 DSML 工具调用标记（或其中的残缺标记）组成。 */
+/** 连续跳过的纯 DSML 标记行上限；超过则视为失控协议循环，放进窗口参与判定。 */
+const MAX_CONSECUTIVE_DSML_LINES = 8;
+
+/** 裸收尾标签：模型退化时常交替输出 `</parameter>` / `</invoke>`，应按碎片化绕过冷却。 */
+const BARE_CLOSING_TAG = /^<\/\s*(?:function_calls|tool_calls|tool_call|parameter|invoke|calls|function)\b[^<>]*>?$/i;
+
+/** 这一行是否仅由带命名空间的 DSML 工具调用标记（或其中的残缺标记）组成。 */
 function isDSMLOnlyLine(line) {
   return line.includes('<') && line.replace(DSML_TOKEN, '').trim() === '';
 }
@@ -106,7 +112,11 @@ function isFragmented(lines, from) {
   }
   let short = 0;
   for (let at = from; at < lines.length; at += 1) {
-    if (plainLength(lines[at]) <= FRAGMENTED_LINE_LIMIT) {
+    if (
+      plainLength(lines[at]) <= FRAGMENTED_LINE_LIMIT ||
+      BARE_CLOSING_TAG.test(lines[at]) ||
+      isDSMLOnlyLine(lines[at])
+    ) {
       short += 1;
     }
   }
@@ -190,6 +200,8 @@ export function createAnalyzer() {
   const lines = [];
   /** 是否位于代码围栏内。 */
   let fence = false;
+  /** 连续跳过的纯 DSML 标记行计数。 */
+  let consecutiveDsml = 0;
 
   /**
    * 收下一整行；命中时返回命中信息。
@@ -203,11 +215,21 @@ export function createAnalyzer() {
       return null;
     }
     if (FENCE.test(line)) {
+      consecutiveDsml = 0;
       fence = !fence;
       return null;
     }
-    if (fence || isDecorative(line) || isDSMLOnlyLine(line)) {
+    if (fence || isDecorative(line)) {
+      consecutiveDsml = 0;
       return null;
+    }
+    if (isDSMLOnlyLine(line)) {
+      consecutiveDsml += 1;
+      if (consecutiveDsml <= MAX_CONSECUTIVE_DSML_LINES) {
+        return null;
+      }
+    } else {
+      consecutiveDsml = 0;
     }
     if (config.inlineRepeat) {
       const inline = inlineRun(line, INLINE_UNIT_LIMIT);
@@ -236,7 +258,8 @@ export function createAnalyzer() {
       const line = lines[at];
       const seen = (counts.get(line) ?? 0) + 1;
       if (seen >= needCount(line, config.threshold, fragmented, config.shortBonus ?? SHORT_LINE_BONUS)) {
-        return { kind: 'line', line, count: seen, fragmented };
+        const forceFragmented = fragmented || BARE_CLOSING_TAG.test(line) || isDSMLOnlyLine(line);
+        return { kind: 'line', line, count: seen, fragmented: forceFragmented };
       }
       counts.set(line, seen);
     }
@@ -252,6 +275,7 @@ export function createAnalyzer() {
      */
     push(delta, config) {
       pending += delta;
+      pending = pending.replace(/\r\n/g, '\n').replace(/\r(?!$)/g, '\n');
       let at = pending.indexOf('\n');
       while (at !== -1) {
         const hit = acceptLine(pending.slice(0, at), config);
@@ -270,7 +294,8 @@ export function createAnalyzer() {
       // 反引号刚写完、还没换行）不是复读，pending 分支以前漏了这一层。
       if (config.inlineRepeat && pending.length > 0 && pending.length <= PENDING_CHECK_LIMIT) {
         const partial = pending.trim();
-        if (partial !== '' && !FENCE.test(partial) && !isDecorative(partial) && !isDSMLOnlyLine(partial)) {
+        const skipDsml = isDSMLOnlyLine(partial) && consecutiveDsml < MAX_CONSECUTIVE_DSML_LINES;
+        if (partial !== '' && !FENCE.test(partial) && !isDecorative(partial) && !skipDsml) {
           const inline = inlineRun(partial, PENDING_UNIT_LIMIT);
           if (inline !== null && inline.count >= config.threshold) {
             return { kind: 'inline', line: inline.unit, count: inline.count };
@@ -285,6 +310,7 @@ export function createAnalyzer() {
       pending = '';
       lines.length = 0;
       fence = false;
+      consecutiveDsml = 0;
     },
   };
 }

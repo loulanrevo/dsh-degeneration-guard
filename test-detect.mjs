@@ -167,27 +167,75 @@ expectHit('纯符号行不拦', '×\n×\n×\n×\n×\n', loose, false);
 }
 
 expectHit(
-  '相邻/残缺/自闭合/裸 DSML 标记行也不拦',
+  '相邻/残缺/自闭合 DSML 标记行（≤8 连续）不拦',
   [
     '</｜DSML｜ calls></｜DSML｜ invoke>',
     '</｜DSML｜ calls></｜DSML｜ invoke>',
     '</｜DSML｜ calls></｜DSML｜ invoke>',
     '</｜DSML｜ calls',
     '</｜DSML｜ calls',
-    '</｜DSML｜ calls',
+    '中间一行正常思考内容。',
     '<｜DSML｜ calls/>',
     '<｜DSML｜ calls/>',
     '<｜DSML｜ calls/>',
-    '</invoke>',
-    '</invoke>',
-    '</invoke>',
-    '</parameter>',
-    '</parameter>',
-    '</parameter>',
   ].join('\n') + '\n',
   strict,
   false,
 );
+
+expectHit(
+  '正常多 invoke DSML 块（间隔真实内容，consecutiveDsml ≤ 2）不拦',
+  [
+    '<｜DSML｜ invoke name="read">',
+    '  <｜DSML｜ parameter name="path">a.js</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+    '<｜DSML｜ invoke name="read">',
+    '  <｜DSML｜ parameter name="path">b.js</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+    '<｜DSML｜ invoke name="read">',
+    '  <｜DSML｜ parameter name="path">c.js</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+    '<｜DSML｜ invoke name="read">',
+    '  <｜DSML｜ parameter name="path">d.js</｜DSML｜ parameter>',
+    '</｜DSML｜ invoke>',
+  ].join('\n') + '\n',
+  strict,
+  false,
+);
+
+// —— 回归：裸收尾标签退化循环 / CR 换行 / 失控 DSML 连续循环必须命中且 fragmented: true ——
+{
+  const bareLoop = '</parameter>\n</invoke>\n'.repeat(4);
+  const hit = feed(bareLoop, strict);
+  if (!hit || hit.fragmented !== true) {
+    failures += 1;
+    console.log(`FAIL  裸收尾标签循环（\\n）应命中且 fragmented=true  ->  ${JSON.stringify(hit)}`);
+  } else {
+    console.log(`ok    裸收尾标签循环（\\n）命中且 fragmented=true  ${JSON.stringify(hit)}`);
+  }
+}
+
+{
+  const crBareLoop = '</parameter>\r</invoke>\r'.repeat(4);
+  const hit = feed(crBareLoop, strict);
+  if (!hit || hit.fragmented !== true) {
+    failures += 1;
+    console.log(`FAIL  CR 换行裸收尾标签循环（\\r）应命中且 fragmented=true  ->  ${JSON.stringify(hit)}`);
+  } else {
+    console.log(`ok    CR 换行裸收尾标签循环（\\r）命中且 fragmented=true  ${JSON.stringify(hit)}`);
+  }
+}
+
+{
+  const runawayDsml = '</｜DSML｜ invoke>\n'.repeat(12);
+  const hit = feed(runawayDsml, strict);
+  if (!hit || hit.fragmented !== true) {
+    failures += 1;
+    console.log(`FAIL  失控 DSML 连续循环（12 行）应命中且 fragmented=true  ->  ${JSON.stringify(hit)}`);
+  } else {
+    console.log(`ok    失控 DSML 连续循环（12 行）命中且 fragmented=true  ${JSON.stringify(hit)}`);
+  }
+}
 
 expectHit(
   '行内重复开启时连续 DSML 标记行不拦',
